@@ -4,6 +4,7 @@ pub mod daemon;
 pub mod dbus;
 pub mod engine;
 pub mod hidraw;
+pub mod inspect;
 pub mod profile;
 pub mod protocol;
 pub mod uinput;

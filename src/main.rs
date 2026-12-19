@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use sc_wisp::{daemon, dbus, profile::ProfileStore};
+use sc_wisp::{daemon, dbus, inspect, profile::ProfileStore};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,6 +34,24 @@ enum Command {
     SetProfile { name: String },
     /// Reload user YAML profiles in the running daemon without restarting.
     Reload,
+    /// Dump live parsed (and optionally raw hex) HID telemetry from Triton endpoints.
+    Inspect {
+        /// Specific /dev/hidrawN path to inspect instead of auto-discovering Triton devices.
+        #[arg(long)]
+        device: Option<PathBuf>,
+        /// Also print raw hex bytes of every incoming HID packet.
+        #[arg(long)]
+        raw: bool,
+        /// Do not enable raw IMU streaming in maintenance feature reports.
+        #[arg(long)]
+        no_imu: bool,
+        /// Passive mode: do not send lizard-off/IMU feature reports (safe while daemon runs).
+        #[arg(long)]
+        passive: bool,
+        /// Minimum interval in milliseconds between steady-state summary lines.
+        #[arg(long, default_value_t = 100)]
+        rate_ms: u64,
+    },
     /// Run a command under a crash-safe controller profile lease.
     Run {
         /// Profile to activate while the command runs (e.g. gamepad, kbm, dualsense-gyro).
@@ -108,6 +128,23 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Reload => {
             let names = dbus::client_reload_profiles().await?;
             println!("Reloaded {} profiles: {}", names.len(), names.join(", "));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Inspect {
+            device,
+            raw,
+            no_imu,
+            passive,
+            rate_ms,
+        } => {
+            inspect::run_inspect(inspect::InspectOptions {
+                device,
+                raw,
+                enable_imu: !no_imu,
+                passive,
+                rate: Duration::from_millis(rate_ms),
+            })
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Run {

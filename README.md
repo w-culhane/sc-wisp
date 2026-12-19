@@ -24,6 +24,10 @@ sc-wisp reload
 
 # Switch the base profile manually
 sc-wisp set-profile gamepad
+
+# Dump live buttons, Grip Sense, trackpads, IMU, battery, and optional raw hex
+sc-wisp inspect --raw
+sc-wisp inspect --passive   # read-only snooping while sc-wisp daemon is running
 ```
 
 ## Built-in Profiles

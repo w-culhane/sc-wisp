@@ -18,8 +18,9 @@
 - **Session D-Bus & CLI**: Exposes `org.scwisp.Input1` on the session bus for
   crash-safe profile leasing, hot-reloading, controller telemetry, and overlay
   signals. The single `sc-wisp` binary provides `daemon`, `status`, `profiles`,
-  `set-profile`, `reload`, and `run` (which holds a profile lease for a child
-  process and sets `SDL_JOYSTICK_HIDAPI_STEAM=0` when not in `passthrough`).
+  `set-profile`, `reload`, `inspect`, and `run` (which holds a profile lease for
+  a child process and sets `SDL_JOYSTICK_HIDAPI_STEAM=0` when not in
+  `passthrough`).
 - **Nix packaging**: `flake.nix` builds with `crane` (`x86_64-linux`) and
   exports the `sc-wisp` package, `overlays.default`, `nixosModules.default`
   (`hardware.sc-wisp.enable` for udev rules and `uinput`), and
@@ -45,8 +46,8 @@ nix flake check
 ### Module Layout (`src/`)
 
 - `main.rs` — `clap` CLI subcommands (`daemon`, `status`, `profiles`,
-  `set-profile`, `reload`, `run`) and `tracing-subscriber` setup (`RUST_LOG`,
-  default `info`).
+  `set-profile`, `reload`, `inspect`, `run`) and `tracing-subscriber` setup
+  (`RUST_LOG`, default `info`).
 - `lib.rs` — Library root re-exporting all modules below.
 - `protocol.rs` — Pure, byte-accurate Triton HID wire protocol following Valve's
   SDL3 HIDAPI Triton driver (`SDL_hidapi_steam_triton.c`): VID/PID constants,
@@ -57,6 +58,10 @@ nix flake check
 - `hidraw.rs` — `/sys/class/hidraw` sysfs discovery (`HID_ID` + `bInterfaceNumber`
   slot filtering for pucks) and non-blocking `HidrawDevice` I/O (`O_NONBLOCK |
   O_CLOEXEC`, `HIDIOCSFEATURE_64` ioctl).
+- `inspect.rs` — Live hardware diagnostic inspector (`sc-wisp inspect`) reading
+  `/dev/hidraw*` to print parsed buttons, Grip Sense, trackpads, IMU, battery,
+  wireless events, and optional raw hex packets (with `--passive`, `--raw`,
+  `--no-imu`, `--device`, and `--rate-ms`).
 - `profile.rs` — `serde-saphyr` YAML profile schema, built-in presets, XDG
   `ProfileStore` loader, and Linux `KEY_*` evdev name mapping (`key_code`).
 - `engine.rs` — Stateful per-controller `MapperEngine` translating `TritonState`
