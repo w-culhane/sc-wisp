@@ -268,7 +268,31 @@ pub async fn run_daemon(default_profile: String) -> Result<()> {
             controllers.remove(&path);
         }
 
-        // 3. Publish controller snapshot and signals on D-Bus.
+        // 3. Apply daemon-internal chords (profile cycling) and publish D-Bus signals.
+        let mut cycled_profile = None;
+        let mut dbus_actions: Vec<&'static str> = Vec::new();
+        for action in system_actions {
+            match action {
+                SystemActionKind::PrevProfile => {
+                    if let Some(next) = shared.lock().unwrap().cycle_profile(-1) {
+                        tracing::info!(profile = next, "Cycled to previous controller profile");
+                        cycled_profile = Some(next);
+                    }
+                }
+                SystemActionKind::NextProfile => {
+                    if let Some(next) = shared.lock().unwrap().cycle_profile(1) {
+                        tracing::info!(profile = next, "Cycled to next controller profile");
+                        cycled_profile = Some(next);
+                    }
+                }
+                other => {
+                    if let Some(name) = other.dbus_name() {
+                        dbus_actions.push(name);
+                    }
+                }
+            }
+        }
+
         let snapshot: Vec<ControllerInfo> = controllers
             .values()
             .filter(|c| c.connected)
@@ -276,7 +300,10 @@ pub async fn run_daemon(default_profile: String) -> Result<()> {
             .collect();
         let controllers_changed = shared.lock().unwrap().set_controllers(snapshot);
 
-        if (controllers_changed || !system_actions.is_empty() || !menu_updates.is_empty())
+        if (controllers_changed
+            || cycled_profile.is_some()
+            || !dbus_actions.is_empty()
+            || !menu_updates.is_empty())
             && let Ok(iface) = connection
                 .object_server()
                 .interface::<_, InputService>(OBJECT_PATH)
@@ -286,8 +313,11 @@ pub async fn run_daemon(default_profile: String) -> Result<()> {
             if controllers_changed {
                 let _ = InputService::controllers_changed(emitter).await;
             }
-            for action in system_actions {
-                let _ = InputService::system_action(emitter, action.as_str()).await;
+            if let Some(profile) = cycled_profile {
+                let _ = InputService::profile_changed(emitter, &profile).await;
+            }
+            for action in dbus_actions {
+                let _ = InputService::system_action(emitter, action).await;
             }
             for update in menu_updates {
                 let _ = InputService::menu_updated(

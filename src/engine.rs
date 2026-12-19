@@ -71,7 +71,10 @@ pub struct MapperEngine {
     mouse_rem_y: f32,
     prev_steam: bool,
     prev_qam: bool,
+    prev_l1: bool,
+    prev_r1: bool,
     steam_chord_used: bool,
+    qam_chord_used: bool,
 }
 
 impl Default for MapperEngine {
@@ -89,7 +92,10 @@ impl MapperEngine {
             mouse_rem_y: 0.0,
             prev_steam: false,
             prev_qam: false,
+            prev_l1: false,
+            prev_r1: false,
             steam_chord_used: false,
+            qam_chord_used: false,
         }
     }
 
@@ -110,29 +116,54 @@ impl MapperEngine {
         let dt = dt_secs.clamp(0.001, 0.1);
         let btns = state.buttons;
 
-        // 1. System buttons & Steam chords (Steam + B => StopGame; plain tap on release => Steam).
+        // 1. System buttons & chords:
+        //    - Steam + B => Close; plain Steam tap on release => Guide
+        //    - QAM + L1 / R1 => PrevProfile / NextProfile; plain QAM tap on release => QuickAccess
         let steam = btns.has(Buttons::STEAM);
         let qam = btns.has(Buttons::QAM);
+        let l1 = btns.has(Buttons::L1);
+        let r1 = btns.has(Buttons::R1);
+
         if steam && btns.has(Buttons::B) && !self.steam_chord_used {
             self.steam_chord_used = true;
-            out.system_actions.push(SystemActionKind::StopGame);
+            out.system_actions.push(SystemActionKind::Close);
             out.haptics
                 .push((HapticSide::Both, HapticCommand::Click, 0));
         }
         if !steam && self.prev_steam {
             if !self.steam_chord_used {
-                out.system_actions.push(SystemActionKind::Steam);
+                out.system_actions.push(SystemActionKind::Guide);
             }
             self.steam_chord_used = false;
         }
-        if qam && !self.prev_qam {
-            out.system_actions.push(SystemActionKind::Qam);
+
+        if qam && l1 && !self.prev_l1 {
+            self.qam_chord_used = true;
+            out.system_actions.push(SystemActionKind::PrevProfile);
+            out.haptics
+                .push((HapticSide::Left, HapticCommand::Tick, -4));
         }
+        if qam && r1 && !self.prev_r1 {
+            self.qam_chord_used = true;
+            out.system_actions.push(SystemActionKind::NextProfile);
+            out.haptics
+                .push((HapticSide::Right, HapticCommand::Tick, -4));
+        }
+        if !qam && self.prev_qam {
+            if !self.qam_chord_used {
+                out.system_actions.push(SystemActionKind::QuickAccess);
+            }
+            self.qam_chord_used = false;
+        }
+
         self.prev_steam = steam;
         self.prev_qam = qam;
+        self.prev_l1 = l1;
+        self.prev_r1 = r1;
 
-        // Suppress normal B press while executing a Steam+B chord.
+        // Suppress buttons consumed by active chords.
         let suppress_b = steam && self.steam_chord_used;
+        let suppress_shoulders = qam && self.qam_chord_used;
 
         // 2. Standard face / shoulder / menu / dpad / stick-click buttons (with optional profile overrides).
         let std_buttons = [
@@ -152,7 +183,7 @@ impl MapperEngine {
             ("dpad-right", Buttons::DPAD_RIGHT, GamepadButton::DpadRight),
         ];
         for (name, mask, default_btn) in std_buttons {
-            if name == "b" && suppress_b {
+            if (name == "b" && suppress_b) || (matches!(name, "l1" | "r1") && suppress_shoulders) {
                 continue;
             }
             if btns.has(mask) {
@@ -618,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn steam_plus_b_emits_stop_game_without_plain_steam_tap() {
+    fn steam_plus_b_emits_close_without_plain_guide_tap() {
         let profile = Profile::gamepad();
         let mut engine = MapperEngine::new();
 
@@ -638,7 +669,7 @@ mod tests {
             ..Default::default()
         };
         let out = engine.process(&chord, &profile, 0.016);
-        assert_eq!(out.system_actions, vec![SystemActionKind::StopGame]);
+        assert_eq!(out.system_actions, vec![SystemActionKind::Close]);
         assert!(!out.gamepad.buttons.contains(&GamepadButton::East));
 
         let release = TritonState::default();
@@ -647,13 +678,57 @@ mod tests {
                 .process(&release, &profile, 0.016)
                 .system_actions
                 .is_empty(),
-            "releasing Steam after a chord does not fire a plain Steam tap"
+            "releasing Steam after a chord does not fire a plain Guide tap"
         );
     }
 
     #[test]
-    fn wii_profile_forwards_raw_imu_for_dualsense_passthrough() {
-        let profile = Profile::wii();
+    fn qam_shoulder_chords_cycle_profiles_without_plain_quick_access_tap() {
+        let profile = Profile::gamepad();
+        let mut engine = MapperEngine::new();
+
+        let hold_qam = TritonState {
+            buttons: Buttons(Buttons::QAM),
+            ..Default::default()
+        };
+        assert!(
+            engine
+                .process(&hold_qam, &profile, 0.016)
+                .system_actions
+                .is_empty()
+        );
+
+        let next = TritonState {
+            buttons: Buttons(Buttons::QAM | Buttons::R1),
+            ..Default::default()
+        };
+        let out = engine.process(&next, &profile, 0.016);
+        assert_eq!(out.system_actions, vec![SystemActionKind::NextProfile]);
+        assert!(!out.gamepad.buttons.contains(&GamepadButton::R1));
+
+        let release = TritonState::default();
+        assert!(
+            engine
+                .process(&release, &profile, 0.016)
+                .system_actions
+                .is_empty()
+        );
+
+        assert!(
+            engine
+                .process(&hold_qam, &profile, 0.016)
+                .system_actions
+                .is_empty()
+        );
+        assert_eq!(
+            engine.process(&release, &profile, 0.016).system_actions,
+            vec![SystemActionKind::QuickAccess]
+        );
+    }
+
+    #[test]
+    fn dualsense_gyro_profile_forwards_raw_imu() {
+        let profile = Profile::dualsense_gyro();
         let mut engine = MapperEngine::new();
         let state = TritonState {
             imu: ImuSample {

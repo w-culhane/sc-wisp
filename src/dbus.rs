@@ -1,9 +1,8 @@
-//! Session D-Bus service (`org.soltra.Input1`) and CLI client helpers.
+//! Session D-Bus service (`org.scwisp.Input1`) and CLI client helpers.
 //!
-//! Matches Soltra's `src/controller.rs` contract 1:1, with crash-safe lease
-//! tracking tied to each caller's D-Bus unique name (`NameOwnerChanged`) and
-//! signals for controller status, profile transitions, system chords, and
-//! future visual radial/touch-menu overlays.
+//! Provides crash-safe profile leasing tied to each caller's D-Bus unique name
+//! (`NameOwnerChanged`), live profile reloading, controller telemetry, and
+//! signals for profile transitions, system chords, and visual menu overlays.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,9 +12,9 @@ use zbus::{Connection, fdo, interface, message::Header};
 
 use crate::profile::{Profile, ProfileStore};
 
-pub const BUS_NAME: &str = "org.soltra.Input1";
-pub const OBJECT_PATH: &str = "/org/soltra/Input1";
-pub const INTERFACE: &str = "org.soltra.Input1";
+pub const BUS_NAME: &str = "org.scwisp.Input1";
+pub const OBJECT_PATH: &str = "/org/scwisp/Input1";
+pub const INTERFACE: &str = "org.scwisp.Input1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerInfo {
@@ -32,7 +31,7 @@ struct Lease {
     owner: String,
     profile: String,
     #[allow(dead_code)]
-    game_id: String,
+    app_id: String,
 }
 
 /// Shared daemon state synchronized between the D-Bus service and the input loop.
@@ -79,6 +78,11 @@ impl SharedState {
         self.profiles.names()
     }
 
+    pub fn reload_profiles(&mut self, store: ProfileStore) -> Vec<String> {
+        self.profiles = store;
+        self.profiles.names()
+    }
+
     pub fn set_base_profile(&mut self, name: &str) -> Result<String> {
         if self.profiles.get(name).is_none() {
             anyhow::bail!("Unknown profile '{name}'");
@@ -87,11 +91,35 @@ impl SharedState {
         Ok(self.active_profile_name().to_owned())
     }
 
+    /// Cycle the currently active profile (top lease if any, otherwise base
+    /// profile) across available non-passthrough profiles.
+    pub fn cycle_profile(&mut self, step: isize) -> Option<String> {
+        let names: Vec<String> = self
+            .profiles
+            .names()
+            .into_iter()
+            .filter(|name| !self.profiles.get(name).is_some_and(|p| p.passthrough))
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        let current = self.active_profile_name();
+        let idx = names.iter().position(|n| n == current).unwrap_or(0);
+        let next_idx = (idx as isize + step).rem_euclid(names.len() as isize) as usize;
+        let next = names[next_idx].clone();
+        if let Some(lease) = self.leases.last_mut() {
+            lease.profile = next.clone();
+        } else {
+            self.base_profile = next.clone();
+        }
+        Some(next)
+    }
+
     pub fn acquire_lease(
         &mut self,
         owner: String,
         profile: &str,
-        game_id: &str,
+        app_id: &str,
     ) -> (u64, Vec<String>) {
         let resolved = if self.profiles.get(profile).is_some() {
             profile.to_owned()
@@ -105,7 +133,7 @@ impl SharedState {
             id,
             owner,
             profile: resolved,
-            game_id: game_id.to_owned(),
+            app_id: app_id.to_owned(),
         });
         (id, self.masked_hidraw_paths())
     }
@@ -161,25 +189,25 @@ impl InputService {
     }
 }
 
-#[interface(name = "org.soltra.Input1")]
+#[interface(name = "org.scwisp.Input1")]
 impl InputService {
     async fn acquire_profile(
         &self,
         #[zbus(header)] header: Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
         profile: &str,
-        game_id: &str,
+        app_id: &str,
     ) -> (u64, Vec<String>) {
         let owner = header.sender().map(|s| s.to_string()).unwrap_or_default();
         let (lease_id, hidraw_paths, active) = {
             let mut state = self.state.lock().unwrap();
-            let (id, paths) = state.acquire_lease(owner, profile, game_id);
+            let (id, paths) = state.acquire_lease(owner, profile, app_id);
             (id, paths, state.active_profile_name().to_owned())
         };
         tracing::info!(
             lease_id,
             profile = active,
-            game_id,
+            app_id,
             "Acquired controller profile lease"
         );
         let _ = Self::profile_changed(&emitter, &active).await;
@@ -200,6 +228,13 @@ impl InputService {
 
     async fn list_profiles(&self) -> Vec<String> {
         self.state.lock().unwrap().profile_names()
+    }
+
+    async fn reload_profiles(&self) -> fdo::Result<Vec<String>> {
+        let store = ProfileStore::load().map_err(|e| fdo::Error::Failed(e.to_string()))?;
+        let names = self.state.lock().unwrap().reload_profiles(store);
+        tracing::info!(count = names.len(), "Reloaded controller profiles");
+        Ok(names)
     }
 
     async fn list_controllers(&self) -> Vec<(u32, String, u8, bool, String)> {
@@ -262,8 +297,7 @@ impl InputService {
     ) -> zbus::Result<()>;
 }
 
-/// Spawn a task watching `NameOwnerChanged` so crashed lease holders never leave
-/// stale game profiles stuck active.
+/// Watch `NameOwnerChanged` so crashed lease holders never leave stale profiles active.
 pub fn spawn_owner_watcher(connection: Connection, state: Arc<Mutex<SharedState>>) {
     tokio::spawn(async move {
         let Ok(proxy) = fdo::DBusProxy::new(&connection).await else {
@@ -370,6 +404,67 @@ pub async fn client_set_base_profile(profile: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn client_reload_profiles() -> Result<Vec<String>> {
+    let conn = Connection::session()
+        .await
+        .context("Failed to connect to session D-Bus")?;
+    let names: Vec<String> = conn
+        .call_method(
+            Some(BUS_NAME),
+            OBJECT_PATH,
+            Some(INTERFACE),
+            "ReloadProfiles",
+            &(),
+        )
+        .await
+        .context("Failed to reload profiles (is sc-wisp daemon running?)")?
+        .body()
+        .deserialize()?;
+    Ok(names)
+}
+
+/// Active CLI lease held by `sc-wisp run` for the lifetime of a child process.
+pub struct CliLease {
+    conn: Connection,
+    lease_id: u64,
+}
+
+impl CliLease {
+    pub async fn acquire(profile: &str, app_id: &str) -> Result<Option<Self>> {
+        let Ok(conn) = Connection::session().await else {
+            return Ok(None);
+        };
+        let reply = match conn
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "AcquireProfile",
+                &(profile, app_id),
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(_) => return Ok(None),
+        };
+        let (lease_id, _paths): (u64, Vec<String>) = reply.body().deserialize()?;
+        Ok(Some(Self { conn, lease_id }))
+    }
+
+    pub async fn release(self) {
+        let _ = self
+            .conn
+            .call_method(
+                Some(BUS_NAME),
+                OBJECT_PATH,
+                Some(INTERFACE),
+                "ReleaseProfile",
+                &(self.lease_id,),
+            )
+            .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,11 +482,11 @@ mod tests {
         }]);
 
         assert_eq!(state.active_profile_name(), "desktop");
-        let (lease1, paths1) = state.acquire_lease(":1.10".into(), "gamepad", "game-1");
+        let (lease1, paths1) = state.acquire_lease(":1.10".into(), "gamepad", "app-1");
         assert_eq!(state.active_profile_name(), "gamepad");
         assert_eq!(paths1, vec!["/dev/hidraw4"]);
 
-        let (_lease2, paths2) = state.acquire_lease(":1.20".into(), "passthrough", "game-2");
+        let (_lease2, paths2) = state.acquire_lease(":1.20".into(), "passthrough", "app-2");
         assert_eq!(state.active_profile_name(), "passthrough");
         assert!(paths2.is_empty(), "passthrough must not mask hidraw");
 
@@ -400,5 +495,17 @@ mod tests {
 
         assert_eq!(state.release_lease(lease1).as_deref(), Some("desktop"));
         assert_eq!(state.active_profile_name(), "desktop");
+    }
+
+    #[test]
+    fn cycle_profile_walks_non_passthrough_profiles_both_ways() {
+        let store = ProfileStore::load_with_dir(None).unwrap();
+        let mut state = SharedState::new(store, "desktop".into());
+        let next = state.cycle_profile(1).unwrap();
+        assert_eq!(next, "dualsense-gyro");
+        let back = state.cycle_profile(-1).unwrap();
+        assert_eq!(back, "desktop");
+        let wrapped = state.cycle_profile(-1).unwrap();
+        assert_eq!(wrapped, "kbm", "skips passthrough when cycling");
     }
 }

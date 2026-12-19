@@ -1,4 +1,6 @@
-use anyhow::Result;
+use std::process::ExitCode;
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use sc_wisp::{daemon, dbus, profile::ProfileStore};
@@ -7,7 +9,7 @@ use sc_wisp::{daemon, dbus, profile::ProfileStore};
 #[command(
     name = "sc-wisp",
     version,
-    about = "Steam-free 2026 Steam Controller mapper daemon"
+    about = "Steam-free Linux input mapper daemon for the 2026 Steam Controller (Triton)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -16,9 +18,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run the background input mapper daemon and org.soltra.Input1 D-Bus service.
+    /// Run the background input mapper daemon and org.scwisp.Input1 D-Bus service.
     Daemon {
-        /// Profile active when no game lease is held.
+        /// Profile active when no application lease is held.
         #[arg(long, default_value = "desktop")]
         default_profile: String,
     },
@@ -28,10 +30,24 @@ enum Command {
     Profiles,
     /// Change the running daemon's base profile.
     SetProfile { name: String },
+    /// Reload user YAML profiles in the running daemon without restarting.
+    Reload,
+    /// Run a command under a crash-safe controller profile lease.
+    Run {
+        /// Profile to activate while the command runs (e.g. gamepad, kbm, dualsense-gyro).
+        #[arg(short, long, default_value = "gamepad")]
+        profile: String,
+        /// Optional application identifier recorded on the lease.
+        #[arg(long)]
+        app_id: Option<String>,
+        /// Command and arguments to execute.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -39,9 +55,21 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
+    match run(Cli::parse()).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("Error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
-        Command::Daemon { default_profile } => daemon::run_daemon(default_profile).await,
+        Command::Daemon { default_profile } => {
+            daemon::run_daemon(default_profile).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Status => {
             let (active, controllers, masked) = dbus::client_status().await?;
             println!("Active profile: {active}");
@@ -60,7 +88,7 @@ async fn main() -> Result<()> {
             if !masked.is_empty() {
                 println!("Masked hidraw paths: {}", masked.join(", "));
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Profiles => {
             let store = ProfileStore::load()?;
@@ -70,12 +98,46 @@ async fn main() -> Result<()> {
             if let Some(dir) = ProfileStore::user_profiles_dir() {
                 println!("\nUser profiles folder: {}", dir.display());
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::SetProfile { name } => {
             dbus::client_set_base_profile(&name).await?;
             println!("Base profile set to '{name}'.");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Reload => {
+            let names = dbus::client_reload_profiles().await?;
+            println!("Reloaded {} profiles: {}", names.len(), names.join(", "));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Run {
+            profile,
+            app_id,
+            command,
+        } => {
+            let (program, args) = command.split_first().context("Command must not be empty")?;
+            let app_id = app_id.unwrap_or_else(|| program.clone());
+            let lease = dbus::CliLease::acquire(&profile, &app_id).await?;
+            if lease.is_none() {
+                tracing::warn!("sc-wisp daemon not running; launching without a profile lease");
+            }
+
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(args);
+            // Prevent SDL3 apps from opening raw Triton hidraw alongside sc-wisp's virtual uinput.
+            if profile != "passthrough" && std::env::var_os("SDL_JOYSTICK_HIDAPI_STEAM").is_none() {
+                cmd.env("SDL_JOYSTICK_HIDAPI_STEAM", "0");
+            }
+            let status = cmd
+                .status()
+                .await
+                .with_context(|| format!("Failed to spawn '{program}'"))?;
+
+            if let Some(lease) = lease {
+                lease.release().await;
+            }
+            let code = status.code().unwrap_or(1) as u8;
+            Ok(ExitCode::from(code))
         }
     }
 }

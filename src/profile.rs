@@ -14,7 +14,7 @@ pub enum VirtualGamepadKind {
     /// Standard Xbox 360 virtual controller (universal XInput compatibility).
     #[default]
     Xbox360,
-    /// Virtual DualSense with 6-axis IMU motion node (ideal for Dolphin Wii / native gyro).
+    /// Virtual DualSense with 6-axis IMU motion node (for emulators and native-gyro games).
     DualSense,
     /// Do not create a virtual gamepad (keyboard + mouse only, or passthrough).
     None,
@@ -64,18 +64,23 @@ pub enum MouseButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SystemActionKind {
-    Steam,
-    Qam,
-    StopGame,
+    Guide,
+    QuickAccess,
+    Close,
+    PrevProfile,
+    NextProfile,
 }
 
 impl SystemActionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Steam => "steam",
-            Self::Qam => "qam",
-            Self::StopGame => "stop_game",
-        }
+    /// D-Bus event name for actions forwarded to external listeners.
+    /// Returns `None` for daemon-internal actions (such as profile cycling).
+    pub fn dbus_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Guide => "guide",
+            Self::QuickAccess => "quick_access",
+            Self::Close => "close",
+            Self::PrevProfile | Self::NextProfile => return None,
+        })
     }
 }
 
@@ -222,8 +227,8 @@ pub struct PaddleBindings {
 pub struct Profile {
     pub name: String,
     pub virtual_gamepad: VirtualGamepadKind,
-    /// When true, the daemon yields virtual remapping and tells Soltra not to
-    /// mask `/dev/hidraw*` so the game can access raw Triton hardware directly.
+    /// When true, the daemon yields virtual remapping and returns no masked
+    /// `/dev/hidraw*` paths so applications can access raw Triton hardware directly.
     pub passthrough: bool,
     pub left_stick: StickMode,
     pub right_stick: StickMode,
@@ -262,9 +267,9 @@ impl Profile {
     pub fn builtins() -> Vec<Self> {
         vec![
             Self::desktop(),
+            Self::dualsense_gyro(),
             Self::gamepad(),
             Self::kbm(),
-            Self::wii(),
             Self::passthrough(),
         ]
     }
@@ -411,9 +416,9 @@ impl Profile {
         }
     }
 
-    pub fn wii() -> Self {
+    pub fn dualsense_gyro() -> Self {
         Self {
-            name: "wii".into(),
+            name: "dualsense-gyro".into(),
             virtual_gamepad: VirtualGamepadKind::DualSense,
             passthrough: false,
             left_stick: StickMode::Gamepad,
@@ -622,7 +627,7 @@ mod tests {
         let store = ProfileStore::load_with_dir(Some(dir.path())).unwrap();
         assert!(store.get("fps-gyro").is_some());
         assert!(store.get("desktop").is_some());
-        assert!(store.get("wii").unwrap().needs_imu());
+        assert!(store.get("dualsense-gyro").unwrap().needs_imu());
         assert!(!store.get("passthrough").unwrap().needs_imu());
     }
 }
